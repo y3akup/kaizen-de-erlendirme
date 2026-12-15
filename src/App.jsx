@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { supabase } from './supabaseClient';
 import {
-  Award, CheckCircle2, ClipboardCheck, Download, Edit3, FileSpreadsheet,
+  Award, CheckCircle2, ClipboardCheck, Download, Edit3,
   LogOut, Plus, Printer, Search, ShieldCheck, Trash2, UserPlus, Users, X,
-  BarChart3, Layers, AlertCircle, Check
+  BarChart3, Layers, AlertCircle, Check, ListChecks
 } from 'lucide-react';
 
 const CRITERIA = [
@@ -43,8 +43,9 @@ export default function App() {
   const [loginError, setLoginError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const [activeTab, setActiveTab] = useState('form');
+  const [activeTab, setActiveTab] = useState('form'); // form | kaizens | report | users
   const [users, setUsers] = useState([]);
+  const [kaizenCatalog, setKaizenCatalog] = useState([]);
   const [evaluations, setEvaluations] = useState([]);
 
   // Değerlendirme Formu State
@@ -56,9 +57,13 @@ export default function App() {
   const [savingForm, setSavingForm] = useState(false);
   const [formMsg, setFormMsg] = useState('');
 
+  // Önceden Toplu Kaizen Tanımlama State
+  const [newKaizen, setNewKaizen] = useState({ kaizen_no: '', kaizen_leader: '', department: '', title: '' });
+  const [bulkKaizenText, setBulkKaizenText] = useState('');
+
   // Rapor & Sertifika State
   const [searchTerm, setSearchTerm] = useState('');
-  const [filterStatus, setFilterStatus] = useState('ALL'); // ALL | PASSED | FAILED
+  const [filterStatus, setFilterStatus] = useState('ALL');
   const [certificateData, setCertificateData] = useState(null);
 
   // Admin Kullanıcı Yönetimi State
@@ -72,11 +77,13 @@ export default function App() {
 
   const fetchAllData = async () => {
     setLoading(true);
-    const [uRes, eRes] = await Promise.all([
+    const [uRes, kRes, eRes] = await Promise.all([
       supabase.from('kaizen_users').select('*').order('created_at', { ascending: true }),
+      supabase.from('kaizen_items').select('*').order('kaizen_no', { ascending: true }),
       supabase.from('kaizen_evaluations').select('*').order('created_at', { ascending: false })
     ]);
     if (uRes.data) setUsers(uRes.data);
+    if (kRes.data) setKaizenCatalog(kRes.data);
     if (eRes.data) setEvaluations(eRes.data);
     setLoading(false);
   };
@@ -108,24 +115,41 @@ export default function App() {
     setLoginPass('');
   };
 
-  const handleKaizenNoBlur = () => {
-    const cleanNo = kaizenNo.trim().toUpperCase();
-    if (!cleanNo) return;
+  // Kaizen No seçildiğinde veya değiştiğinde bilgileri ve kullanıcının önceki puanını getir
+  const handleSelectKaizenNo = (selectedNo) => {
+    const cleanNo = selectedNo.trim().toUpperCase();
     setKaizenNo(cleanNo);
+    setFormMsg('');
 
-    const existingAny = evaluations.find(e => e.kaizen_no === cleanNo);
-    if (existingAny) {
-      if (!kaizenLeader) setKaizenLeader(existingAny.kaizen_leader);
-      if (!department) setDepartment(existingAny.department || '');
+    if (!cleanNo) {
+      setKaizenLeader('');
+      setDepartment('');
+      setScores(Object.fromEntries(CRITERIA.map(c => [c.id, 0])));
+      setNotes('');
+      return;
+    }
+
+    const catalogMatch = kaizenCatalog.find(k => k.kaizen_no.toUpperCase() === cleanNo);
+    const existingEvalMatch = evaluations.find(e => e.kaizen_no.toUpperCase() === cleanNo);
+
+    if (catalogMatch) {
+      setKaizenLeader(catalogMatch.kaizen_leader || '');
+      setDepartment(catalogMatch.department || '');
+    } else if (existingEvalMatch) {
+      setKaizenLeader(existingEvalMatch.kaizen_leader || '');
+      setDepartment(existingEvalMatch.department || '');
     }
 
     const myExisting = evaluations.find(
-      e => e.kaizen_no === cleanNo && e.evaluator_username === currentUser.username
+      e => e.kaizen_no.toUpperCase() === cleanNo && e.evaluator_username === currentUser.username
     );
     if (myExisting) {
       setScores(myExisting.scores);
       setNotes(myExisting.notes || '');
       setFormMsg('Bu Kaizen için daha önce girdiğiniz puanlar yüklendi. Güncelleyip kaydedebilirsiniz.');
+    } else {
+      setScores(Object.fromEntries(CRITERIA.map(c => [c.id, 0])));
+      setNotes('');
     }
   };
 
@@ -137,7 +161,7 @@ export default function App() {
   const handleSaveEvaluation = async (e) => {
     e.preventDefault();
     if (!kaizenNo.trim() || !kaizenLeader.trim()) {
-      alert('Lütfen Kaizen No ve Kaizen Lideri alanlarını doldurun.');
+      alert('Lütfen Kaizen No seçin ve Kaizen Lideri bilgisini doğrulayın.');
       return;
     }
 
@@ -175,14 +199,75 @@ export default function App() {
     fetchAllData();
   };
 
+  // Önceden Kaizen Tanımlama İşlemleri
+  const handleAddSingleKaizen = async (e) => {
+    e.preventDefault();
+    if (!newKaizen.kaizen_no.trim() || !newKaizen.kaizen_leader.trim()) return;
+
+    const { error } = await supabase
+      .from('kaizen_items')
+      .upsert([{
+        kaizen_no: newKaizen.kaizen_no.trim().toUpperCase(),
+        kaizen_leader: newKaizen.kaizen_leader.trim(),
+        department: newKaizen.department.trim(),
+        title: newKaizen.title.trim()
+      }], { onConflict: 'kaizen_no' });
+
+    if (error) {
+      alert('Kaizen eklenemedi: ' + error.message);
+      return;
+    }
+    setNewKaizen({ kaizen_no: '', kaizen_leader: '', department: '', title: '' });
+    fetchAllData();
+  };
+
+  const handleBulkKaizenImport = async () => {
+    const lines = bulkKaizenText.split('\n').map(l => l.trim()).filter(Boolean);
+    if (!lines.length) return;
+
+    const rows = lines.map(line => {
+      const parts = line.split(/[;,\t]+/).map(p => p.trim());
+      return {
+        kaizen_no: (parts[0] || '').toUpperCase(),
+        kaizen_leader: parts[1] || '',
+        department: parts[2] || '',
+        title: parts[3] || ''
+      };
+    }).filter(r => r.kaizen_no && r.kaizen_leader);
+
+    if (!rows.length) {
+      alert('Lütfen en az "Kaizen No, Kaizen Lideri" formatında satır girin.');
+      return;
+    }
+
+    const { error } = await supabase
+      .from('kaizen_items')
+      .upsert(rows, { onConflict: 'kaizen_no' });
+
+    if (error) {
+      alert('Toplu Kaizen yükleme hatası: ' + error.message);
+      return;
+    }
+    setBulkKaizenText('');
+    alert(`${rows.length} adet Kaizen başarıyla listeye eklendi/güncellendi.`);
+    fetchAllData();
+  };
+
+  const handleDeleteCatalogKaizen = async (id, kNo) => {
+    if (!confirm(`${kNo} kaydını tanımlı Kaizen listesinden silmek istediğinize emin misiniz?`)) return;
+    await supabase.from('kaizen_items').delete().eq('id', id);
+    fetchAllData();
+  };
+
   const aggregatedKaizens = useMemo(() => {
     const map = {};
     evaluations.forEach(ev => {
       if (!map[ev.kaizen_no]) {
+        const cat = kaizenCatalog.find(k => k.kaizen_no.toUpperCase() === ev.kaizen_no.toUpperCase());
         map[ev.kaizen_no] = {
           kaizen_no: ev.kaizen_no,
           kaizen_leader: ev.kaizen_leader,
-          department: ev.department || '-',
+          department: ev.department || cat?.department || '-',
           records: []
         };
       }
@@ -212,7 +297,7 @@ export default function App() {
         return true;
       })
       .sort((a, b) => b.average - a.average);
-  }, [evaluations, searchTerm, filterStatus]);
+  }, [evaluations, kaizenCatalog, searchTerm, filterStatus]);
 
   const stats = useMemo(() => {
     const allMap = new Set(evaluations.map(e => e.kaizen_no));
@@ -389,27 +474,27 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#F1F4F6] font-sans text-[#002B45]">
       {/* KURUMSAL ÜST BAR */}
       <header className="bg-[#002B45] text-white shadow-lg print:hidden">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5">
-            <div className="p-2.5 rounded-xl bg-[#45B4AA]/20 border border-[#45B4AA]/40">
-              <Award className="w-7 h-7 text-[#45B4AA]" />
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-xl bg-[#45B4AA]/20 border border-[#45B4AA]/40">
+              <Award className="w-6 h-6 text-[#45B4AA]" />
             </div>
             <div>
-              <h1 className="font-bold text-lg tracking-wide text-white">KAİZEN DEĞERLENDİRME SİSTEMİ</h1>
-              <p className="text-xs text-[#C4C7C8]">Sürekli İyileştirme Kurulu • 75 Puan Sertifika Barajı</p>
+              <h1 className="font-bold text-base sm:text-lg tracking-wide text-white">KAİZEN DEĞERLENDİRME SİSTEMİ</h1>
+              <p className="text-[11px] text-[#C4C7C8]">Sürekli İyileştirme Kurulu • 75 Puan Sertifika Barajı</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-3">
             <div className="text-right">
-              <div className="text-sm font-bold text-white">{currentUser.full_name}</div>
-              <div className="text-xs font-bold text-[#45B4AA]">
+              <div className="text-xs sm:text-sm font-bold text-white">{currentUser.full_name}</div>
+              <div className="text-[11px] font-bold text-[#45B4AA]">
                 {currentUser.role === 'admin' ? 'Sistem Yöneticisi (Admin)' : 'Değerlendirme Jürisi'}
               </div>
             </div>
             <button
               onClick={handleLogout}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold bg-white/10 hover:bg-white/20 text-white border border-white/15 transition"
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-white/10 hover:bg-white/20 text-white border border-white/15 transition"
             >
               <LogOut className="w-4 h-4" /> Çıkış
             </button>
@@ -417,22 +502,32 @@ export default function App() {
         </div>
 
         {/* NAVİGASYON SEKMELERİ */}
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex gap-2 border-t border-white/10 pt-2.5">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-wrap gap-1.5 border-t border-white/10 pt-2">
           <button
             onClick={() => setActiveTab('form')}
-            className={`flex items-center gap-2 px-5 py-2.5 text-xs font-bold rounded-t-xl transition ${
+            className={`flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-t-xl transition ${
               activeTab === 'form'
-                ? 'bg-[#F1F4F6] text-[#002B45] shadow-sm'
+                ? 'bg-[#F1F4F6] text-[#002B45]'
                 : 'text-[#C4C7C8] hover:text-white hover:bg-white/10'
             }`}
           >
             <ClipboardCheck className="w-4 h-4 text-[#45B4AA]" /> Kaizen Değerlendir
           </button>
           <button
+            onClick={() => setActiveTab('kaizens')}
+            className={`flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-t-xl transition ${
+              activeTab === 'kaizens'
+                ? 'bg-[#F1F4F6] text-[#002B45]'
+                : 'text-[#C4C7C8] hover:text-white hover:bg-white/10'
+            }`}
+          >
+            <ListChecks className="w-4 h-4 text-[#45B4AA]" /> Toplu Kaizen Girişi ({kaizenCatalog.length})
+          </button>
+          <button
             onClick={() => setActiveTab('report')}
-            className={`flex items-center gap-2 px-5 py-2.5 text-xs font-bold rounded-t-xl transition ${
+            className={`flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-t-xl transition ${
               activeTab === 'report'
-                ? 'bg-[#F1F4F6] text-[#002B45] shadow-sm'
+                ? 'bg-[#F1F4F6] text-[#002B45]'
                 : 'text-[#C4C7C8] hover:text-white hover:bg-white/10'
             }`}
           >
@@ -441,9 +536,9 @@ export default function App() {
           {currentUser.role === 'admin' && (
             <button
               onClick={() => setActiveTab('users')}
-              className={`flex items-center gap-2 px-5 py-2.5 text-xs font-bold rounded-t-xl transition ${
+              className={`flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-t-xl transition ${
                 activeTab === 'users'
-                  ? 'bg-[#F1F4F6] text-[#002B45] shadow-sm'
+                  ? 'bg-[#F1F4F6] text-[#002B45]'
                   : 'text-[#C4C7C8] hover:text-white hover:bg-white/10'
               }`}
             >
@@ -454,52 +549,49 @@ export default function App() {
       </header>
 
       {/* ANA İÇERİK */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 print:p-0">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 print:p-0">
         {/* 1. SEKME: KAİZEN DEĞERLENDİRME FORMU */}
         {activeTab === 'form' && (
-          <form onSubmit={handleSaveEvaluation} className="space-y-6">
-            {/* ÜST BİLGİ & SABİT PUAN KARTI */}
-            <div className="bg-white rounded-2xl shadow-sm border border-[#C4C7C8]/60 p-6 sticky top-2 z-20">
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 mb-5 border-b border-gray-100">
+          <form onSubmit={handleSaveEvaluation} className="space-y-5">
+            {/* KAYDIRDIKÇA SAYFAYI İŞGAL ETMEYEN İNCE SABİT PUAN ŞERİDİ */}
+            <div className="bg-[#002B45] text-white rounded-xl shadow-md px-4 py-2.5 sticky top-2 z-20 flex flex-wrap items-center justify-between gap-3 border border-[#45B4AA]/40">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold truncate">
+                <span className="text-[#45B4AA]">{kaizenNo || 'KAİZEN SEÇİLMEDİ'}</span>
+                {kaizenLeader && <span className="text-[#C4C7C8] hidden sm:inline">• {kaizenLeader}</span>}
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
+                  totalScore >= 75 ? 'bg-[#45B4AA] text-white' : 'bg-white/15 text-[#C4C7C8]'
+                }`}>
+                  {totalScore >= 75 ? 'SERTİFİKA BARAJI GEÇİLDİ' : `${Math.max(0, 75 - totalScore)}p kaldı`}
+                </span>
+                <div className="text-base sm:text-lg font-bold text-[#45B4AA]">
+                  {totalScore} <span className="text-xs text-white/70">/ 100</span>
+                </div>
+              </div>
+            </div>
+
+            {/* KAİZEN SEÇİM VE KİMLİK KARTI (SABİT DEĞİL, NORMAL AKIŞTA) */}
+            <div className="bg-white rounded-2xl shadow-sm border border-[#C4C7C8]/60 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-4 border-b border-gray-100">
                 <div>
                   <span className="text-[11px] font-bold uppercase tracking-wider text-[#45B4AA]">PUKÖ Değerlendirme Formu</span>
-                  <h2 className="text-lg font-bold text-[#002B45]">KAİZEN KİMLİK BİLGİLERİ</h2>
+                  <h2 className="text-base font-bold text-[#002B45]">KAİZEN SEÇİMİ VE KİMLİK BİLGİLERİ</h2>
                 </div>
-
-                {/* CANLI PUAN GÖSTERGESİ */}
-                <div className="flex items-center gap-4 bg-[#F1F4F6] px-5 py-3 rounded-xl border border-[#C4C7C8]/70">
-                  <div>
-                    <div className="text-[11px] font-bold text-gray-500">TOPLAM PUAN</div>
-                    <div className="flex items-baseline gap-1">
-                      <span className={`text-3xl font-bold ${totalScore >= 75 ? 'text-[#45B4AA]' : 'text-[#002B45]'}`}>
-                        {totalScore}
-                      </span>
-                      <span className="text-sm font-bold text-gray-400">/ 100</span>
-                    </div>
-                  </div>
-                  <div className="h-10 w-px bg-[#C4C7C8]"></div>
-                  <div className="min-w-[160px]">
-                    <div className="flex justify-between text-[11px] font-bold mb-1">
-                      <span>Sertifika Barajı: 75p</span>
-                      <span className={totalScore >= 75 ? 'text-[#45B4AA]' : 'text-gray-500'}>
-                        {totalScore >= 75 ? 'GEÇTİ' : `${75 - totalScore}p kaldı`}
-                      </span>
-                    </div>
-                    <div className="w-full bg-gray-200 rounded-full h-2.5 overflow-hidden">
-                      <div
-                        className="h-full transition-all duration-300"
-                        style={{
-                          width: `${Math.min(100, totalScore)}%`,
-                          backgroundColor: totalScore >= 75 ? '#45B4AA' : '#002B45'
-                        }}
-                      />
-                    </div>
-                  </div>
-                </div>
+                {kaizenCatalog.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('kaizens')}
+                    className="text-xs font-bold text-[#45B4AA] hover:underline"
+                  >
+                    + Önceden Toplu Kaizen Listesi Ekle
+                  </button>
+                )}
               </div>
 
               {formMsg && (
-                <div className="mb-5 p-3.5 rounded-xl text-xs font-bold bg-[#45B4AA]/15 text-[#002B45] border border-[#45B4AA] flex items-center gap-2">
+                <div className="mb-4 p-3 rounded-xl text-xs font-bold bg-[#45B4AA]/15 text-[#002B45] border border-[#45B4AA] flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-[#45B4AA] shrink-0" />
                   <span>{formMsg}</span>
                 </div>
@@ -507,17 +599,25 @@ export default function App() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div>
-                  <label className="block text-xs font-bold text-[#002B45] mb-1">Kaizen No *</label>
-                  <input
-                    type="text"
+                  <label className="block text-xs font-bold text-[#002B45] mb-1">Kaizen No Seçin *</label>
+                  <select
                     required
                     value={kaizenNo}
-                    onChange={e => setKaizenNo(e.target.value)}
-                    onBlur={handleKaizenNoBlur}
-                    placeholder="Örn: KZN-2026-01"
-                    className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-sm uppercase font-bold text-[#002B45] focus:outline-none focus:border-[#45B4AA]"
-                  />
+                    onChange={e => handleSelectKaizenNo(e.target.value)}
+                    className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-sm font-bold text-[#002B45] bg-white focus:outline-none focus:border-[#45B4AA]"
+                  >
+                    <option value="">-- Kaizen No Seçiniz --</option>
+                    {kaizenCatalog.map(k => (
+                      <option key={k.id} value={k.kaizen_no}>
+                        {k.kaizen_no} — {k.kaizen_leader}
+                      </option>
+                    ))}
+                    {kaizenNo && !kaizenCatalog.some(k => k.kaizen_no === kaizenNo) && (
+                      <option value={kaizenNo}>{kaizenNo}</option>
+                    )}
+                  </select>
                 </div>
+
                 <div>
                   <label className="block text-xs font-bold text-[#002B45] mb-1">Kaizen Lideri *</label>
                   <input
@@ -525,20 +625,22 @@ export default function App() {
                     required
                     value={kaizenLeader}
                     onChange={e => setKaizenLeader(e.target.value)}
-                    placeholder="Ad Soyad"
-                    className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-sm text-[#002B45] focus:outline-none focus:border-[#45B4AA]"
+                    placeholder="Seçim yapılınca otomatik gelir"
+                    className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-sm text-[#002B45] bg-gray-50 focus:outline-none focus:border-[#45B4AA]"
                   />
                 </div>
+
                 <div>
                   <label className="block text-xs font-bold text-[#002B45] mb-1">Bölüm / Fabrika</label>
                   <input
                     type="text"
                     value={department}
                     onChange={e => setDepartment(e.target.value)}
-                    placeholder="Örn: Montaj Hattı"
-                    className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-sm text-[#002B45] focus:outline-none focus:border-[#45B4AA]"
+                    placeholder="Bölüm bilgisi"
+                    className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-sm text-[#002B45] bg-gray-50 focus:outline-none focus:border-[#45B4AA]"
                   />
                 </div>
+
                 <div>
                   <label className="block text-xs font-bold text-[#002B45] mb-1">Değerlendiren Jüri</label>
                   <input
@@ -558,36 +660,36 @@ export default function App() {
 
               return (
                 <div key={group.key} className="bg-white rounded-2xl shadow-sm border border-[#C4C7C8]/60 overflow-hidden">
-                  <div className="bg-[#002B45] px-6 py-3.5 flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
+                  <div className="bg-[#002B45] px-5 py-3 flex items-center justify-between">
+                    <div className="flex items-center gap-2">
                       <Layers className="w-4 h-4 text-[#45B4AA]" />
-                      <h3 className="text-sm font-bold text-white tracking-wide">{group.title}</h3>
+                      <h3 className="text-xs sm:text-sm font-bold text-white tracking-wide">{group.title}</h3>
                     </div>
                     <span className="text-xs font-bold px-3 py-1 rounded-full bg-[#45B4AA] text-white">
-                      Adım Puanı: {groupSum} / {group.max}p
+                      {groupSum} / {group.max}p
                     </span>
                   </div>
 
                   <div className="divide-y divide-gray-100">
                     {groupCriteria.map(c => (
-                      <div key={c.id} className="p-4 sm:px-6 flex flex-col md:flex-row md:items-center justify-between gap-4 hover:bg-gray-50/80 transition">
+                      <div key={c.id} className="p-4 sm:px-5 flex flex-col md:flex-row md:items-center justify-between gap-3 hover:bg-gray-50/80 transition">
                         <div className="flex items-start gap-3 flex-1">
                           <span className="w-7 h-7 rounded-lg bg-[#002B45]/10 text-[#002B45] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
                             {c.id}
                           </span>
                           <div>
-                            <p className="text-sm text-[#002B45] leading-snug">{c.text}</p>
+                            <p className="text-xs sm:text-sm text-[#002B45] leading-snug">{c.text}</p>
                             <span className="inline-block mt-1 text-[11px] font-bold text-gray-400">
                               Maksimum: {c.max} Puan
                             </span>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
+                        <div className="flex items-center gap-1.5 shrink-0 self-end md:self-center">
                           <button
                             type="button"
                             onClick={() => setScores(prev => ({ ...prev, [c.id]: 0 }))}
-                            className={`px-3 py-1.5 text-xs rounded-lg font-bold border transition ${
+                            className={`px-2.5 py-1.5 text-xs rounded-lg font-bold border transition ${
                               scores[c.id] === 0
                                 ? 'bg-[#002B45] text-white border-[#002B45]'
                                 : 'bg-white text-gray-600 border-[#C4C7C8] hover:bg-gray-100'
@@ -598,7 +700,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => setScores(prev => ({ ...prev, [c.id]: c.max / 2 }))}
-                            className={`px-3 py-1.5 text-xs rounded-lg font-bold border transition ${
+                            className={`px-2.5 py-1.5 text-xs rounded-lg font-bold border transition ${
                               scores[c.id] === c.max / 2
                                 ? 'bg-[#002B45] text-white border-[#002B45]'
                                 : 'bg-white text-gray-600 border-[#C4C7C8] hover:bg-gray-100'
@@ -609,7 +711,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => setScores(prev => ({ ...prev, [c.id]: c.max }))}
-                            className={`px-3 py-1.5 text-xs rounded-lg font-bold border transition ${
+                            className={`px-2.5 py-1.5 text-xs rounded-lg font-bold border transition ${
                               scores[c.id] === c.max
                                 ? 'bg-[#45B4AA] text-white border-[#45B4AA]'
                                 : 'bg-white text-gray-600 border-[#C4C7C8] hover:bg-gray-100'
@@ -627,7 +729,7 @@ export default function App() {
                               const val = Math.min(c.max, Math.max(0, Number(e.target.value)));
                               setScores(prev => ({ ...prev, [c.id]: val }));
                             }}
-                            className="w-16 border border-[#C4C7C8] rounded-lg px-2 py-1.5 text-center font-bold text-sm text-[#002B45] focus:outline-none focus:border-[#45B4AA]"
+                            className="w-16 border border-[#C4C7C8] rounded-lg px-2 py-1.5 text-center font-bold text-xs sm:text-sm text-[#002B45] focus:outline-none focus:border-[#45B4AA]"
                           />
                         </div>
                       </div>
@@ -638,7 +740,7 @@ export default function App() {
             })}
 
             {/* KAYDETME ALANI */}
-            <div className="bg-white rounded-2xl shadow-sm border border-[#C4C7C8]/60 p-5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
+            <div className="bg-white rounded-2xl shadow-sm border border-[#C4C7C8]/60 p-4 sm:p-5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
               <input
                 type="text"
                 value={notes}
@@ -649,7 +751,7 @@ export default function App() {
               <button
                 type="submit"
                 disabled={savingForm}
-                className="px-8 py-3.5 rounded-xl bg-[#45B4AA] hover:bg-[#3a9d94] text-white font-bold text-sm shadow-md transition flex items-center justify-center gap-2"
+                className="px-7 py-3.5 rounded-xl bg-[#45B4AA] hover:bg-[#3a9d94] text-white font-bold text-sm shadow-md transition flex items-center justify-center gap-2"
               >
                 <Check className="w-5 h-5" />
                 {savingForm ? 'Kaydediliyor...' : `Değerlendirmeyi Kaydet (${totalScore} Puan)`}
@@ -658,10 +760,136 @@ export default function App() {
           </form>
         )}
 
-        {/* 2. SEKME: ORTALAMA & SERTİFİKA RAPORU */}
+        {/* 2. SEKME: ÖNCEDEN TOPLU KAİZEN GİRİŞİ */}
+        {activeTab === 'kaizens' && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="space-y-6">
+              <form onSubmit={handleAddSingleKaizen} className="bg-white rounded-2xl shadow-sm border border-[#C4C7C8]/60 p-5 space-y-3">
+                <h3 className="font-bold text-sm flex items-center gap-2 text-[#002B45]">
+                  <Plus className="w-4 h-4 text-[#45B4AA]" /> Tekli Kaizen Tanımla
+                </h3>
+                <input
+                  type="text"
+                  required
+                  placeholder="Kaizen No (Örn: KZN-2026-01)"
+                  value={newKaizen.kaizen_no}
+                  onChange={e => setNewKaizen({ ...newKaizen, kaizen_no: e.target.value })}
+                  className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-xs uppercase font-bold"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Kaizen Lideri (Ad Soyad)"
+                  value={newKaizen.kaizen_leader}
+                  onChange={e => setNewKaizen({ ...newKaizen, kaizen_leader: e.target.value })}
+                  className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-xs"
+                />
+                <input
+                  type="text"
+                  placeholder="Bölüm / Hat"
+                  value={newKaizen.department}
+                  onChange={e => setNewKaizen({ ...newKaizen, department: e.target.value })}
+                  className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-xs"
+                />
+                <input
+                  type="text"
+                  placeholder="Kaizen Konusu / Başlığı (İsteğe bağlı)"
+                  value={newKaizen.title}
+                  onChange={e => setNewKaizen({ ...newKaizen, title: e.target.value })}
+                  className="w-full border border-[#C4C7C8] rounded-lg px-3 py-2 text-xs"
+                />
+                <button type="submit" className="w-full py-2.5 rounded-lg bg-[#002B45] hover:bg-[#003d61] text-white text-xs font-bold transition">
+                  Kaizen Listesine Ekle
+                </button>
+              </form>
+
+              <div className="bg-white rounded-2xl shadow-sm border border-[#C4C7C8]/60 p-5 space-y-3">
+                <h3 className="font-bold text-sm flex items-center gap-2 text-[#002B45]">
+                  <ListChecks className="w-4 h-4 text-[#45B4AA]" /> Toplu Kaizen Listesi Yapıştır
+                </h3>
+                <p className="text-[11px] text-gray-500 leading-relaxed">
+                  Her satıra: <strong>Kaizen No, Kaizen Lideri, Bölüm, Konu</strong> yazın (Excel'den kopyalayıp yapıştırabilirsiniz).
+                </p>
+                <textarea
+                  rows="6"
+                  value={bulkKaizenText}
+                  onChange={e => setBulkKaizenText(e.target.value)}
+                  placeholder={"KZN-101, Mehmet Yılmaz, Montaj, Aparat İyileştirme\nKZN-102, Selin Demir, Kalite, Ölçüm Süresi"}
+                  className="w-full border border-[#C4C7C8] rounded-lg p-2.5 text-xs font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleBulkKaizenImport}
+                  className="w-full py-2.5 rounded-lg bg-[#45B4AA] hover:bg-[#3a9d94] text-white text-xs font-bold transition"
+                >
+                  Kaizen Listesini Toplu Yükle
+                </button>
+              </div>
+            </div>
+
+            <div className="lg:col-span-2 bg-white rounded-2xl shadow-sm border border-[#C4C7C8]/60 overflow-hidden">
+              <div className="p-4 bg-[#002B45] flex items-center justify-between">
+                <h3 className="font-bold text-sm text-white">
+                  Değerlendirmeye Hazır Kaizen Listesi ({kaizenCatalog.length})
+                </h3>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#F1F4F6] text-[#002B45] border-b border-[#C4C7C8]">
+                      <th className="p-3.5">Kaizen No</th>
+                      <th className="p-3.5">Kaizen Lideri</th>
+                      <th className="p-3.5">Bölüm</th>
+                      <th className="p-3.5">Konu</th>
+                      <th className="p-3.5 text-right">İşlem</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {kaizenCatalog.map(k => (
+                      <tr key={k.id} className="hover:bg-gray-50">
+                        <td className="p-3.5 font-bold text-[#002B45]">{k.kaizen_no}</td>
+                        <td className="p-3.5 font-bold">{k.kaizen_leader}</td>
+                        <td className="p-3.5 text-gray-600">{k.department || '-'}</td>
+                        <td className="p-3.5 text-gray-500">{k.title || '-'}</td>
+                        <td className="p-3.5 text-right space-x-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleSelectKaizenNo(k.kaizen_no);
+                              setActiveTab('form');
+                            }}
+                            className="text-[#45B4AA] hover:underline font-bold"
+                          >
+                            Değerlendir
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCatalogKaizen(k.id, k.kaizen_no)}
+                            className="text-red-600 hover:text-red-800 inline-flex items-center gap-1 font-bold"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> Sil
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {kaizenCatalog.length === 0 && (
+                      <tr>
+                        <td colSpan="5" className="p-8 text-center text-gray-500">
+                          Henüz önceden tanımlanmış Kaizen bulunmuyor. Sol panelden tekli veya toplu ekleyebilirsiniz.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 3. SEKME: ORTALAMA & SERTİFİKA RAPORU */}
         {activeTab === 'report' && (
           <div className="space-y-6">
-            {/* ÖZET İSTATİSTİK KARTLARI */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 print:hidden">
               <div className="bg-white rounded-2xl p-5 border border-[#C4C7C8]/60 shadow-sm">
                 <div className="text-xs font-bold text-gray-500">DEĞERLENDİRİLEN KAİZEN</div>
@@ -677,7 +905,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* ARAMA & FİLTRE ÇUBUĞU */}
             <div className="bg-white rounded-2xl shadow-sm border border-[#C4C7C8]/60 p-4 flex flex-wrap items-center justify-between gap-3 print:hidden">
               <div className="relative flex-1 min-w-[240px]">
                 <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-3" />
@@ -690,7 +917,7 @@ export default function App() {
                 />
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {['ALL', 'PASSED', 'FAILED'].map(st => (
                   <button
                     key={st}
@@ -714,7 +941,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* SERTİFİKA ÖNİZLEME MODALI */}
             {certificateData && (
               <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 print:static print:bg-white print:p-0">
                 <div className="bg-white rounded-2xl max-w-3xl w-full p-8 border-8 border-[#002B45] relative shadow-2xl print:shadow-none print:w-full">
@@ -761,7 +987,6 @@ export default function App() {
               </div>
             )}
 
-            {/* KAİZEN LİSTESİ */}
             <div className="space-y-4 print:hidden">
               {aggregatedKaizens.map(item => (
                 <div
@@ -811,7 +1036,6 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* JÜRİ PUAN DETAYLARI */}
                   <div className="mt-4 pt-3.5 border-t border-gray-100 flex flex-wrap gap-2">
                     {item.records.map(rec => (
                       <div key={rec.id} className="flex items-center gap-2 text-xs bg-[#F1F4F6] border border-[#C4C7C8]/60 rounded-lg px-3 py-1.5">
@@ -837,7 +1061,7 @@ export default function App() {
           </div>
         )}
 
-        {/* 3. SEKME: KULLANICI & ŞİFRE YÖNETİMİ */}
+        {/* 4. SEKME: KULLANICI & ŞİFRE YÖNETİMİ */}
         {activeTab === 'users' && currentUser.role === 'admin' && (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="space-y-6">
